@@ -10,10 +10,20 @@ import pytesseract
 import streamlit as st
 from PIL import Image, ImageOps
 
-# Tesseract 설치 경로가 다른 경우 아래 경로를 본인 PC에 맞게 수정하세요.
-pytesseract.pytesseract.tesseract_cmd = (
-    r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-)
+# 실행 환경에 따라 Tesseract 경로를 자동 설정합니다.
+# Windows 로컬 실행에서는 기본 설치 경로를 사용하고,
+# Streamlit Cloud(Linux)에서는 PATH에 설치된 tesseract를 사용합니다.
+import os
+import shutil
+
+if os.name == "nt":
+    windows_tesseract = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+    if os.path.exists(windows_tesseract):
+        pytesseract.pytesseract.tesseract_cmd = windows_tesseract
+else:
+    linux_tesseract = shutil.which("tesseract")
+    if linux_tesseract:
+        pytesseract.pytesseract.tesseract_cmd = linux_tesseract
 
 st.set_page_config(
     page_title="카드전표 자동검수",
