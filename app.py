@@ -1,5 +1,7 @@
-import re
 import hashlib
+import os
+import re
+import shutil
 import zipfile
 from io import BytesIO
 
@@ -9,12 +11,6 @@ import pandas as pd
 import pytesseract
 import streamlit as st
 from PIL import Image, ImageOps
-
-# 실행 환경에 따라 Tesseract 경로를 자동 설정합니다.
-# Windows 로컬 실행에서는 기본 설치 경로를 사용하고,
-# Streamlit Cloud(Linux)에서는 PATH에 설치된 tesseract를 사용합니다.
-import os
-import shutil
 
 if os.name == "nt":
     windows_tesseract = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
@@ -34,15 +30,23 @@ st.set_page_config(
 st.title("📑 카드 매출전표 자동검수")
 st.caption("이미지 내 전표 자동 분리 · OCR · 엑셀 생성")
 
+try:
+    available_langs = pytesseract.get_languages(config="")
+    if "kor" not in available_langs:
+        st.error(
+            "⚠️ 서버에 Tesseract 한글 언어팩(kor)이 없습니다. "
+            "`packages.txt`에 `tesseract-ocr-kor`를 넣고 Reboot하세요."
+        )
+except Exception as e:
+    st.error(f"⚠️ Tesseract OCR 실행 오류: {e}")
+
 
 def pil_to_cv(image):
-    """PIL 이미지를 OpenCV 형식으로 변환합니다."""
     image = ImageOps.exif_transpose(image).convert("RGB")
     return cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
 
 
 def detect_receipts(image):
-    """외곽 사각형을 기준으로 전표 영역을 탐지합니다."""
     h, w = image.shape[:2]
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     blurred = cv2.GaussianBlur(gray, (5, 5), 0)
@@ -64,7 +68,6 @@ def detect_receipts(image):
         x, y, cw, ch = cv2.boundingRect(contour)
         ratio = cw / max(ch, 1)
 
-        # 카드전표 형태의 세로 사각형
         if not (0.35 <= ratio <= 1.15):
             continue
         if cw < w * 0.12 or ch < h * 0.12:
@@ -92,32 +95,47 @@ def detect_receipts(image):
             selected.append((x, y, cw, ch))
 
     selected.sort(key=lambda box: (box[1], box[0]))
-    return [image[y:y + ch, x:x + cw] for x, y, cw, ch in selected]
+    return [image[y : y + ch, x : x + cw] for x, y, cw, ch in selected]
 
 
-def preprocess(image):
-    """OCR 인식률 향상을 위한 전처리."""
+def preprocess_variants(image):
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    gray = cv2.resize(
-        gray, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC
+    scaled = cv2.resize(gray, None, fx=2.5, fy=2.5, interpolation=cv2.INTER_CUBIC)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(scaled)
+
+    otsu = cv2.threshold(clahe, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
+    adaptive = cv2.adaptiveThreshold(
+        scaled, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 11
     )
-    gray = cv2.createCLAHE(
-        clipLimit=2.0, tileGridSize=(8, 8)
-    ).apply(gray)
-    return gray
+    return [clahe, otsu, adaptive]
+
+
+def normalize_ocr_digits(text):
+    text = text.translate(str.maketrans("０１２３４５６７８９ＯｏＩｌＳＢ", "0123456789001158"))
+    return text
 
 
 def run_ocr(image):
-    processed = preprocess(image)
-    return pytesseract.image_to_string(
-        processed,
-        lang="kor+eng",
-        config="--psm 6",
-    )
+    variants = preprocess_variants(image)
+    texts = []
+    for idx, img in enumerate(variants):
+        psm = "--psm 6" if idx == 0 else "--psm 4"
+        raw = pytesseract.image_to_string(img, lang="kor+eng", config=psm)
+        texts.append(normalize_ocr_digits(raw))
+        if idx == 0 and re.search(r"\d{4,}", normalize_ocr_digits(raw)):
+            break
+
+    best_text = max(texts, key=lambda t: len(re.findall(r"\d", t)))
+    if len(re.findall(r"\d", best_text)) < 6:
+        digit_raw = pytesseract.image_to_string(
+            variants[1],
+            config="--psm 6 -c tessedit_char_whitelist=0123456789,.-:/원",
+        )
+        best_text = f"{best_text}\n[DIGIT_PASS]\n{normalize_ocr_digits(digit_raw)}"
+    return best_text
 
 
 def find_value(text, labels):
-    """항목명 다음에 나오는 값을 추출합니다."""
     lines = [
         re.sub(r"\s+", " ", line).strip()
         for line in text.splitlines()
@@ -156,14 +174,12 @@ def extract_date(text):
 
 
 def extract_amount(text):
-    """전표의 거래/결제/승인 금액을 우선순위에 따라 추출합니다."""
     lines = [
         re.sub(r"\s+", " ", line).strip()
         for line in text.splitlines()
         if line.strip()
     ]
 
-    # 금액 항목명은 구체적인 항목부터 확인합니다.
     labels = [
         r"거래\s*금액",
         r"결제\s*금액",
@@ -173,8 +189,7 @@ def extract_amount(text):
         r"총\s*금액",
         r"합\s*계",
     ]
-    # OCR이 천 단위 구분기호 쉼표를 마침표로 오인하는 경우도 허용합니다.
-    number_pattern = r"(\d{1,3}(?:[,\.]\d{3})+|\d{4,})"
+    number_pattern = r"(\d{1,3}(?:[,\.\s]\d{3})+|\d{4,})"
     excluded = r"공급가액|부가세|봉사료|면세금액|세액"
 
     for label in labels:
@@ -188,9 +203,8 @@ def extract_amount(text):
                 line,
             )
             if match:
-                return int(re.sub(r"[,\.]", "", match.group(1)))
+                return int(re.sub(r"[,\.\s]", "", match.group(1)))
 
-            # 항목명과 금액이 다음 줄에 분리된 경우
             if re.search(label, line) and index + 1 < len(lines):
                 next_line = lines[index + 1]
                 number = re.search(
@@ -198,15 +212,14 @@ def extract_amount(text):
                     next_line,
                 )
                 if number:
-                    return int(re.sub(r"[,\.]", "", number.group(1)))
+                    return int(re.sub(r"[,\.\s]", "", number.group(1)))
 
-    # 항목명이 OCR에서 누락된 경우에는 '원'이 붙은 큰 금액만 보조 탐색
     for line in lines:
         if re.search(excluded, line):
             continue
         match = re.search(number_pattern + r"\s*원", line)
         if match:
-            return int(re.sub(r"[,\.]", "", match.group(1)))
+            return int(re.sub(r"[,\.\s]", "", match.group(1)))
 
     return None
 
@@ -284,7 +297,6 @@ if uploaded:
     st.write(f"현재 업로드 파일: {len(uploaded)}개")
 
     if st.button("🔍 새 전표 분석 시작", type="primary"):
-        # 기존 결과와 증빙 이미지를 유지하고, 아직 분석하지 않은 파일만 추가 처리합니다.
         all_results = list(st.session_state.get("results", []))
         receipt_image_files = dict(st.session_state.get("receipt_image_files", {}))
         processed_uploads = dict(st.session_state.get("processed_uploads", {}))
@@ -310,7 +322,6 @@ if uploaded:
                     image = pil_to_cv(pil_image)
                     receipts = detect_receipts(image)
 
-                    # 전표 탐지 실패 시 전체 이미지로 OCR 진행
                     if not receipts:
                         receipts = [image]
                         errors.append(
@@ -323,7 +334,6 @@ if uploaded:
                         result = analyze_receipt(receipt, file.name, receipt_index)
                         receipt_id = str(len(all_results) + 1)
 
-                        # OCR에 사용한 전표 영역을 이미지 파일로 보관합니다.
                         ok, encoded = cv2.imencode(
                             ".jpg", receipt, [int(cv2.IMWRITE_JPEG_QUALITY), 95]
                         )
@@ -336,14 +346,14 @@ if uploaded:
                                 f"{receipt_index}.jpg"
                             )
                             receipt_image_files[receipt_id] = (
-                                image_name, encoded.tobytes()
+                                image_name,
+                                encoded.tobytes(),
                             )
 
                         result["_선택ID"] = receipt_id
                         all_results.append(result)
                         newly_added += 1
 
-                    # 분석이 끝난 파일의 해시를 기록해 다음 실행 때 중복 처리하지 않습니다.
                     processed_uploads[file_hash] = {
                         "filename": file.name,
                         "receipt_count": len(receipts),
@@ -359,13 +369,13 @@ if uploaded:
             st.session_state["processed_uploads"] = processed_uploads
             st.session_state["errors"] = errors
 
-            # 새로 추가한 전표도 다운로드 선택 목록에 자동 포함합니다.
             previously_selected = st.session_state.get(
                 "selected_receipt_ids",
                 [str(i) for i in range(1, len(all_results) - newly_added + 1)],
             )
             newly_created_ids = [
-                str(i) for i in range(
+                str(i)
+                for i in range(
                     len(all_results) - newly_added + 1,
                     len(all_results) + 1,
                 )
@@ -391,7 +401,6 @@ if uploaded:
         st.rerun()
 
 
-
 if "results" in st.session_state:
     results = st.session_state["results"]
     df = pd.DataFrame(results).drop(columns=["_선택ID"], errors="ignore")
@@ -406,7 +415,11 @@ if "results" in st.session_state:
         date_text = str(record.get("거래일시") or "날짜 미확인")
         vendor_text = str(record.get("가맹점명") or "가맹점 미확인")
         amount_text = record.get("거래금액")
-        amount_label = f"{int(amount_text):,}원" if amount_text not in (None, "") else "금액 미확인"
+        amount_label = (
+            f"{int(amount_text):,}원"
+            if amount_text not in (None, "")
+            else "금액 미확인"
+        )
         selection_options[receipt_id] = (
             f"전표 {receipt_id} | {date_text} | {vendor_text} | {amount_label}"
         )
@@ -419,7 +432,8 @@ if "results" in st.session_state:
         key="selected_receipt_ids",
     )
     selected_results = [
-        record for record in results
+        record
+        for record in results
         if str(record.get("_선택ID", "")) in selected_ids
     ]
     selected_df = pd.DataFrame(selected_results)
@@ -436,8 +450,15 @@ if "results" in st.session_state:
 
     if export_mode == "기본 추출표":
         available_fields = [
-            "원본파일", "전표번호", "거래일시", "가맹점명", "거래금액",
-            "부가세", "카드번호", "결제방법", "승인번호",
+            "원본파일",
+            "전표번호",
+            "거래일시",
+            "가맹점명",
+            "거래금액",
+            "부가세",
+            "카드번호",
+            "결제방법",
+            "승인번호",
         ]
         default_fields = ["거래일시", "가맹점명", "거래금액", "부가세", "승인번호"]
         selected_fields = st.multiselect(
@@ -448,7 +469,7 @@ if "results" in st.session_state:
         )
 
         if selected_fields and not selected_df.empty:
-            st.dataframe(selected_df[selected_fields], width="stretch", hide_index=True)
+            st.dataframe(selected_df[selected_fields], use_container_width=True, hide_index=True)
         elif not selected_fields:
             st.info("엑셀로 추출할 항목을 선택하세요.")
         else:
@@ -457,9 +478,11 @@ if "results" in st.session_state:
         if selected_fields and not selected_df.empty:
             output = BytesIO()
             with pd.ExcelWriter(output, engine="openpyxl") as writer:
-                selected_df[selected_fields].to_excel(writer, sheet_name="전표추출내역", index=False)
+                selected_df[selected_fields].to_excel(
+                    writer, sheet_name="전표추출내역", index=False
+                )
                 ws = writer.sheets["전표추출내역"]
-                from openpyxl.styles import Font, PatternFill, Border, Side, Alignment
+                from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
                 from openpyxl.utils import get_column_letter
 
                 thin = Side(style="thin", color="000000")
@@ -475,7 +498,9 @@ if "results" in st.session_state:
                         cell.border = Border(left=thin, right=thin, top=thin, bottom=thin)
                 for col_idx, column in enumerate(ws.columns, 1):
                     values = [len(str(c.value or "")) for c in column]
-                    ws.column_dimensions[get_column_letter(col_idx)].width = min(max(max(values) + 4, 12), 30)
+                    ws.column_dimensions[get_column_letter(col_idx)].width = min(
+                        max(max(values) + 4, 12), 30
+                    )
                 ws.freeze_panes = "A2"
 
             st.download_button(
@@ -536,13 +561,13 @@ if "results" in st.session_state:
         layout_df = pd.DataFrame(layout_rows, columns=default_layout_fields)
         if layout_fields:
             st.markdown("### ④ 엑셀 미리보기")
-            st.dataframe(layout_df[layout_fields], width="stretch", hide_index=True)
+            st.dataframe(layout_df[layout_fields], use_container_width=True, hide_index=True)
         else:
             st.info("표에 표시할 열을 하나 이상 선택하세요.")
 
         if layout_fields:
             output = BytesIO()
-            from openpyxl.styles import Font, PatternFill, Border, Side, Alignment
+            from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
             from openpyxl.utils import get_column_letter
 
             with pd.ExcelWriter(output, engine="openpyxl") as writer:
@@ -553,7 +578,6 @@ if "results" in st.session_state:
                 thin = Side(style="thin", color="000000")
                 border = Border(left=thin, right=thin, top=thin, bottom=thin)
 
-                # 제목 행
                 for cell in ws[1]:
                     cell.font = Font(name="맑은 고딕", size=10, bold=True, color="0000FF")
                     cell.fill = PatternFill("solid", fgColor="D9D9D9")
@@ -561,40 +585,50 @@ if "results" in st.session_state:
                     cell.border = border
                 ws.row_dimensions[1].height = 24
 
-                # 데이터 행
                 for row_num in range(2, ws.max_row + 1):
                     for cell in ws[row_num]:
                         cell.font = Font(name="맑은 고딕", size=10, color="0000FF")
                         cell.alignment = Alignment(horizontal="center", vertical="center")
                         cell.border = border
 
-                # 금액/수량 숫자 서식
                 for col_idx, field in enumerate(layout_fields, 1):
                     col_letter = get_column_letter(col_idx)
                     if field in ("단가(원)", "금액(원)", "수량"):
                         for row_num in range(2, ws.max_row + 1):
-                            ws.cell(row_num, col_idx).number_format = '#,##0'
+                            ws.cell(row_num, col_idx).number_format = "#,##0"
 
                     width_map = {
-                        "집행일": 13, "지급처": 14, "품명": 24,
-                        "수량": 9, "단가(원)": 14, "금액(원)": 14, "비고": 12,
+                        "집행일": 13,
+                        "지급처": 14,
+                        "품명": 24,
+                        "수량": 9,
+                        "단가(원)": 14,
+                        "금액(원)": 14,
+                        "비고": 12,
                     }
                     ws.column_dimensions[col_letter].width = width_map.get(field, 14)
 
-                # 합계 행: 금액(원) 열에 합계 표시
                 total_row = ws.max_row + 1
                 if "금액(원)" in layout_fields:
                     amount_col = layout_fields.index("금액(원)") + 1
-                    ws.cell(total_row, amount_col).value = f"=SUM({get_column_letter(amount_col)}2:{get_column_letter(amount_col)}{ws.max_row})"
+                    ws.cell(total_row, amount_col).value = (
+                        f"=SUM({get_column_letter(amount_col)}2:"
+                        f"{get_column_letter(amount_col)}{ws.max_row})"
+                    )
                     ws.cell(total_row, amount_col).number_format = '#,##0"원"'
-                    ws.cell(total_row, amount_col).font = Font(name="맑은 고딕", bold=True, color="0000FF")
-                    ws.cell(total_row, amount_col).alignment = Alignment(horizontal="center", vertical="center")
+                    ws.cell(total_row, amount_col).font = Font(
+                        name="맑은 고딕", bold=True, color="0000FF"
+                    )
+                    ws.cell(total_row, amount_col).alignment = Alignment(
+                        horizontal="center", vertical="center"
+                    )
                     ws.cell(total_row, amount_col).border = border
 
-                    # 첫 번째 열에 합계 표시
                     ws.cell(total_row, 1).value = "합계"
                     ws.cell(total_row, 1).font = Font(name="맑은 고딕", bold=True, color="0000FF")
-                    ws.cell(total_row, 1).alignment = Alignment(horizontal="center", vertical="center")
+                    ws.cell(total_row, 1).alignment = Alignment(
+                        horizontal="center", vertical="center"
+                    )
                     ws.cell(total_row, 1).border = border
 
                     for col_idx in range(1, ws.max_column + 1):
@@ -620,7 +654,6 @@ if "results" in st.session_state:
 
     image_files = st.session_state.get("receipt_image_files", {})
 
-    # 개별 원본 이미지는 기존처럼 ZIP으로 별도 다운로드
     zip_buffer = BytesIO()
     included_images = 0
     with zipfile.ZipFile(zip_buffer, "w", compression=zipfile.ZIP_DEFLATED) as zip_file:
@@ -658,18 +691,24 @@ if "results" in st.session_state:
         st.caption(f"현재 이미지가 있는 선택 전표: {len(available_receipts)}개")
 
         if len(available_receipts) < merge_count:
-            st.warning(f"전표 {merge_count}개를 한 장에 배치하려면 이미지가 {merge_count}개 이상 필요합니다. 현재 {len(available_receipts)}개입니다.")
+            st.warning(
+                f"전표 {merge_count}개를 한 장에 배치하려면 이미지가 {merge_count}개 이상 필요합니다. "
+                f"현재 {len(available_receipts)}개입니다."
+            )
         else:
-            # 선택한 개수는 페이지당 최대 전표 수입니다. 남은 전표도 다음 A4에 이어서 배치합니다.
-            page_width, page_height = 2480, 3508  # A4 세로, 300dpi
+            page_width, page_height = 2480, 3508
             margin = 100
             gap = 70
             columns = 2
-            pages = [available_receipts[i:i + merge_count]
-                     for i in range(0, len(available_receipts), merge_count)]
+            pages = [
+                available_receipts[i : i + merge_count]
+                for i in range(0, len(available_receipts), merge_count)
+            ]
 
-            st.success(f"총 {len(available_receipts)}개 전표를 A4 {len(pages)}장으로 나눕니다: " +
-                       " + ".join(str(len(page)) + "개" for page in pages))
+            st.success(
+                f"총 {len(available_receipts)}개 전표를 A4 {len(pages)}장으로 나눕니다: "
+                + " + ".join(str(len(page)) + "개" for page in pages)
+            )
 
             for page_index, page_receipts in enumerate(pages, start=1):
                 rows = (len(page_receipts) + columns - 1) // columns
