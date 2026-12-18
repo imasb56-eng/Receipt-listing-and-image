@@ -1,7 +1,6 @@
 import re
 import hashlib
-import shutil
-from pathlib import Path
+import zipfile
 from io import BytesIO
 
 import cv2
@@ -11,20 +10,18 @@ import pytesseract
 import streamlit as st
 from PIL import Image, ImageOps
 
-# 배포 환경(Streamlit Cloud/Linux)에서는 PATH에서 Tesseract를 찾고,
-# Windows 로컬 실행에서는 기본 설치 경로를 보조 경로로 사용합니다.
-tesseract_path = shutil.which("tesseract")
-if not tesseract_path and Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe").exists():
-    tesseract_path = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-pytesseract.pytesseract.tesseract_cmd = tesseract_path or "tesseract"
+# Tesseract 설치 경로가 다른 경우 아래 경로를 본인 PC에 맞게 수정하세요.
+pytesseract.pytesseract.tesseract_cmd = (
+    r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+)
 
 st.set_page_config(
-    page_title="카드 매출전표 엑셀전환",
+    page_title="카드전표 자동검수",
     page_icon="📑",
     layout="wide",
 )
 
-st.title("📑 카드 매출전표 엑셀전환")
+st.title("📑 카드 매출전표 자동검수")
 st.caption("이미지 내 전표 자동 분리 · OCR · 엑셀 생성")
 
 
@@ -607,56 +604,101 @@ if "results" in st.session_state:
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
 
-    st.markdown("### 📎 증빙 이미지 한 장으로 다운로드")
-    st.caption("선택한 영수증을 2열로 배치해 하나의 PNG 이미지로 합칩니다. 엑셀 파일과는 별도로 다운로드됩니다.")
+    st.markdown("### 📎 증빙 이미지 합치기 (한글 붙여넣기용 A4)")
+    st.caption("선택한 전표 중 원하는 개수만큼 골라 A4 세로 한 장에 배치합니다. PNG는 한글(HWP)에 바로 붙여넣을 수 있습니다.")
 
     image_files = st.session_state.get("receipt_image_files", {})
-    selected_image_bytes = []
+
+    # 개별 원본 이미지는 기존처럼 ZIP으로 별도 다운로드
+    zip_buffer = BytesIO()
+    included_images = 0
+    with zipfile.ZipFile(zip_buffer, "w", compression=zipfile.ZIP_DEFLATED) as zip_file:
+        for receipt_id in selected_ids:
+            image_item = image_files.get(str(receipt_id))
+            if image_item:
+                image_name, image_bytes = image_item
+                zip_file.writestr(image_name, image_bytes)
+                included_images += 1
+
+    if included_images:
+        st.download_button(
+            f"🗂️ 선택 전표 {included_images}개 개별 다운로드 (ZIP)",
+            data=zip_buffer.getvalue(),
+            file_name="증빙이미지_개별파일.zip",
+            mime="application/zip",
+        )
+    else:
+        st.info("개별 다운로드할 증빙 이미지가 없습니다.")
+
+    available_receipts = []
     for receipt_id in selected_ids:
         image_item = image_files.get(str(receipt_id))
         if image_item:
-            selected_image_bytes.append(image_item[1])
+            available_receipts.append((str(receipt_id), image_item[1]))
 
-    if selected_image_bytes:
-        # 영수증별 동일한 배치 칸을 만들고 원본 비율을 유지해 가운데에 배치합니다.
-        columns = 2
-        rows = (len(selected_image_bytes) + columns - 1) // columns
-        cell_width = 680
-        cell_height = 980
-        outer_margin = 36
-        gap = 28
-
-        canvas_width = outer_margin * 2 + columns * cell_width + gap * (columns - 1)
-        canvas_height = outer_margin * 2 + rows * cell_height + gap * (rows - 1)
-        combined = Image.new("RGB", (canvas_width, canvas_height), "white")
-
-        for index, image_bytes in enumerate(selected_image_bytes):
-            with Image.open(BytesIO(image_bytes)) as opened:
-                receipt_image = ImageOps.exif_transpose(opened).convert("RGB")
-
-            receipt_image.thumbnail((cell_width - 40, cell_height - 40), Image.Resampling.LANCZOS)
-
-            col = index % columns
-            row_index = index // columns
-            cell_x = outer_margin + col * (cell_width + gap)
-            cell_y = outer_margin + row_index * (cell_height + gap)
-
-            paste_x = cell_x + (cell_width - receipt_image.width) // 2
-            paste_y = cell_y + (cell_height - receipt_image.height) // 2
-            combined.paste(receipt_image, (paste_x, paste_y))
-
-        image_output = BytesIO()
-        combined.save(image_output, format="PNG", optimize=True)
-
-        st.image(combined, caption=f"선택한 증빙 {len(selected_image_bytes)}개를 한 장으로 합친 미리보기", use_container_width=True)
-        st.download_button(
-            f"🖼️ 증빙 이미지 {len(selected_image_bytes)}개 합본 다운로드 (PNG)",
-            data=image_output.getvalue(),
-            file_name=f"증빙이미지_{len(selected_image_bytes)}개_합본.png",
-            mime="image/png",
+    if available_receipts:
+        merge_count = st.radio(
+            "A4 한 장에 합칠 전표 개수",
+            options=[4, 6, 8],
+            format_func=lambda count: f"전표 {count}개 합치기",
+            horizontal=True,
+            key="merge_receipt_count",
         )
+        st.caption(f"현재 이미지가 있는 선택 전표: {len(available_receipts)}개")
+
+        if len(available_receipts) < merge_count:
+            st.warning(f"전표 {merge_count}개를 한 장에 배치하려면 이미지가 {merge_count}개 이상 필요합니다. 현재 {len(available_receipts)}개입니다.")
+        else:
+            # 선택한 개수는 페이지당 최대 전표 수입니다. 남은 전표도 다음 A4에 이어서 배치합니다.
+            page_width, page_height = 2480, 3508  # A4 세로, 300dpi
+            margin = 100
+            gap = 70
+            columns = 2
+            pages = [available_receipts[i:i + merge_count]
+                     for i in range(0, len(available_receipts), merge_count)]
+
+            st.success(f"총 {len(available_receipts)}개 전표를 A4 {len(pages)}장으로 나눕니다: " +
+                       " + ".join(str(len(page)) + "개" for page in pages))
+
+            for page_index, page_receipts in enumerate(pages, start=1):
+                rows = (len(page_receipts) + columns - 1) // columns
+                cell_width = (page_width - 2 * margin - gap * (columns - 1)) // columns
+                cell_height = (page_height - 2 * margin - gap * (rows - 1)) // rows
+                combined = Image.new("RGB", (page_width, page_height), "white")
+
+                for index, (_receipt_id, image_bytes) in enumerate(page_receipts):
+                    with Image.open(BytesIO(image_bytes)) as opened:
+                        receipt_image = ImageOps.exif_transpose(opened).convert("RGB")
+
+                    receipt_image.thumbnail(
+                        (cell_width - 36, cell_height - 36),
+                        Image.Resampling.LANCZOS,
+                    )
+                    col = index % columns
+                    row_index = index // columns
+                    cell_x = margin + col * (cell_width + gap)
+                    cell_y = margin + row_index * (cell_height + gap)
+                    paste_x = cell_x + (cell_width - receipt_image.width) // 2
+                    paste_y = cell_y + (cell_height - receipt_image.height) // 2
+                    combined.paste(receipt_image, (paste_x, paste_y))
+
+                image_output = BytesIO()
+                combined.save(image_output, format="PNG", dpi=(300, 300), optimize=True)
+                st.image(
+                    combined,
+                    caption=f"A4 {page_index}/{len(pages)} 페이지 · 전표 {len(page_receipts)}개 · 300dpi",
+                    use_container_width=True,
+                )
+                st.download_button(
+                    f"🖼️ A4 {page_index}페이지 다운로드 ({len(page_receipts)}개)",
+                    data=image_output.getvalue(),
+                    file_name=f"A4_증빙이미지_{page_index}페이지_{len(page_receipts)}개.png",
+                    mime="image/png",
+                    key=f"download_a4_receipts_page_{page_index}",
+                )
+
     else:
-        st.info("증빙 이미지가 없습니다. 전표를 다시 분석해 주세요.")
+        st.info("합칠 증빙 이미지가 없습니다. 전표를 선택하거나 이미지를 다시 분석해 주세요.")
 
     with st.expander("금액 인식 원문 확인 (오류 분석용)"):
         for i, row in enumerate(results, 1):
