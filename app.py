@@ -173,7 +173,8 @@ def extract_amount(text):
         r"총\s*금액",
         r"합\s*계",
     ]
-    number_pattern = r"(\d{1,3}(?:,\d{3})+|\d{4,})"
+    # OCR이 천 단위 구분기호 쉼표를 마침표로 오인하는 경우도 허용합니다.
+    number_pattern = r"(\d{1,3}(?:[,\.]\d{3})+|\d{4,})"
     excluded = r"공급가액|부가세|봉사료|면세금액|세액"
 
     for label in labels:
@@ -187,7 +188,7 @@ def extract_amount(text):
                 line,
             )
             if match:
-                return int(match.group(1).replace(",", ""))
+                return int(re.sub(r"[,\.]", "", match.group(1)))
 
             # 항목명과 금액이 다음 줄에 분리된 경우
             if re.search(label, line) and index + 1 < len(lines):
@@ -197,7 +198,7 @@ def extract_amount(text):
                     next_line,
                 )
                 if number:
-                    return int(number.group(1).replace(",", ""))
+                    return int(re.sub(r"[,\.]", "", number.group(1)))
 
     # 항목명이 OCR에서 누락된 경우에는 '원'이 붙은 큰 금액만 보조 탐색
     for line in lines:
@@ -205,7 +206,7 @@ def extract_amount(text):
             continue
         match = re.search(number_pattern + r"\s*원", line)
         if match:
-            return int(match.group(1).replace(",", ""))
+            return int(re.sub(r"[,\.]", "", match.group(1)))
 
     return None
 
