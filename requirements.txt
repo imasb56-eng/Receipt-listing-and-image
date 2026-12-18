@@ -1,0 +1,7 @@
+streamlit>=1.40,<2
+opencv-python-headless>=4.10
+numpy>=1.26,<3
+pandas>=2.2,<4
+pytesseract>=0.3.13
+Pillow>=10
+openpyxl>=3.1
